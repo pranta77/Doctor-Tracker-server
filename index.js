@@ -3,7 +3,7 @@ import express from "express";
 import cors from "cors";
 import cookieParser from "cookie-parser";
 import helmet from "helmet";
-import mongoose from "mongoose";
+import { MongoClient, ObjectId } from "mongodb";
 import dotenv from "dotenv";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
@@ -19,7 +19,6 @@ const PORT = Number(process.env.PORT) || 5000;
 const MONGODB_URI = process.env.MONGODB_URI;
 const JWT_SECRET = process.env.JWT_SECRET;
 const FRONTEND_URL = process.env.FRONTEND_URL || "http://localhost:3000";
-const BACKEND_URL = process.env.BACKEND_URL || "http://localhost:5000";
 const EMAIL_FROM = process.env.EMAIL_FROM;
 const isProduction = process.env.NODE_ENV === "production";
 
@@ -46,6 +45,46 @@ if (!process.env.ADMIN_EMAIL || !process.env.ADMIN_PASSWORD) {
 if (process.env.ADMIN_PASSWORD.length < 12) {
   throw new Error("ADMIN_PASSWORD must contain at least 12 characters.");
 }
+
+// ==========================================
+// DATABASE
+// ==========================================
+
+const client = new MongoClient(MONGODB_URI, {
+  serverSelectionTimeoutMS: 10000,
+});
+
+let db;
+let Admin;
+let Doctor;
+let Patient;
+
+const connectDatabase = async () => {
+  await client.connect();
+
+  db = client.db("doctor_tracker");
+
+  Admin = db.collection("admins");
+  Doctor = db.collection("doctors");
+  Patient = db.collection("patients");
+
+  await Promise.all([
+    Admin.createIndex({ email: 1 }, { unique: true }),
+    Admin.createIndex({ verificationTokenHash: 1 }),
+    Admin.createIndex({ createdAt: -1 }),
+
+    Doctor.createIndex({ name: 1 }),
+    Doctor.createIndex({ specialization: 1 }),
+    Doctor.createIndex({ createdAt: -1 }),
+
+    Patient.createIndex({ name: 1 }),
+    Patient.createIndex({ doctorId: 1 }),
+    Patient.createIndex({ createdAt: -1 }),
+    Patient.createIndex({ gender: 1 }),
+  ]);
+
+  console.log("MongoDB connected successfully.");
+};
 
 // ==========================================
 // GLOBAL SECURITY MIDDLEWARE
@@ -103,185 +142,6 @@ app.use((req, res, next) => {
 });
 
 // ==========================================
-// DATABASE MODELS
-// ==========================================
-
-const adminSchema = new mongoose.Schema(
-  {
-    email: {
-      type: String,
-      required: true,
-      unique: true,
-      lowercase: true,
-      trim: true,
-      maxlength: 254,
-    },
-
-    passwordHash: {
-      type: String,
-      required: true,
-      select: false,
-    },
-
-    role: {
-      type: String,
-      enum: ["super_admin", "admin", "viewer"],
-      default: "super_admin",
-    },
-
-    isActive: {
-      type: Boolean,
-      default: true,
-    },
-
-    isEmailVerified: {
-      type: Boolean,
-      default: false,
-    },
-
-    verificationTokenHash: {
-      type: String,
-      select: false,
-    },
-
-    verificationTokenExpires: {
-      type: Date,
-      select: false,
-    },
-
-    sessionVersion: {
-      type: Number,
-      default: 0,
-      min: 0,
-    },
-
-    lastLoginAt: {
-      type: Date,
-      default: null,
-    },
-
-    passwordChangedAt: {
-      type: Date,
-      default: null,
-    },
-  },
-  {
-    timestamps: true,
-    strict: "throw",
-  }
-);
-
-
-
-const Admin = mongoose.model("Admin", adminSchema);
-
-// ==========================================
-// DOCTOR MODEL
-// ==========================================
-
-const doctorSchema = new mongoose.Schema(
-  {
-    name: {
-      type: String,
-      required: true,
-      trim: true,
-      maxlength: 100,
-    },
-
-    specialization: {
-      type: String,
-      required: true,
-      trim: true,
-      maxlength: 100,
-    },
-
-    hospital: {
-      type: String,
-      required: true,
-      trim: true,
-      maxlength: 150,
-    },
-
-    phone: {
-      type: String,
-      required: true,
-      trim: true,
-      maxlength: 25,
-    },
-
-    email: {
-      type: String,
-      required: true,
-      lowercase: true,
-      trim: true,
-      maxlength: 254,
-    },
-  },
-  { timestamps: true }
-);
-
-doctorSchema.index({ name: 1 });
-doctorSchema.index({ specialization: 1 });
-doctorSchema.index({ createdAt: -1 });
-
-const Doctor = mongoose.model("Doctor", doctorSchema);
-
-// ==========================================
-// PATIENT MODEL
-// ==========================================
-
-const patientSchema = new mongoose.Schema(
-  {
-    name: {
-      type: String,
-      required: true,
-      trim: true,
-      maxlength: 100,
-    },
-
-    age: {
-      type: Number,
-      required: true,
-      min: 0,
-      max: 150,
-    },
-
-    gender: {
-      type: String,
-      required: true,
-      enum: ["Male", "Female", "Other"],
-    },
-
-    phone: {
-      type: String,
-      required: true,
-      trim: true,
-      maxlength: 25,
-    },
-
-    condition: {
-      type: String,
-      required: true,
-      trim: true,
-      maxlength: 200,
-    },
-
-    doctorId: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: "Doctor",
-      required: true,
-    },
-  },
-  { timestamps: true }
-);
-
-patientSchema.index({ name: 1 });
-patientSchema.index({ doctorId: 1 });
-patientSchema.index({ createdAt: -1 });
-
-const Patient = mongoose.model("Patient", patientSchema);
-
-// ==========================================
 // COOKIE CONFIGURATION
 // ==========================================
 
@@ -335,7 +195,10 @@ app.use("/api", apiLimiter);
 // COMMON HELPERS
 // ==========================================
 
-const isValidId = (id) => mongoose.isValidObjectId(id);
+const isValidId = (id) =>
+  typeof id === "string" && /^[a-f\d]{24}$/i.test(id);
+
+const toObjectId = (id) => new ObjectId(id);
 
 const isValidEmail = (email) =>
   typeof email === "string" &&
@@ -350,6 +213,17 @@ const generateVerificationToken = () =>
 
 const hashVerificationToken = (token) =>
   crypto.createHash("sha256").update(token).digest("hex");
+
+const isValidString = (value, maxLength = 200) =>
+  typeof value === "string" &&
+  value.trim().length > 0 &&
+  value.trim().length <= maxLength;
+
+const createHttpError = (message, status = 400) => {
+  const error = new Error(message);
+  error.status = status;
+  return error;
+};
 
 const getPagination = (query) => {
   const page = Math.max(
@@ -382,15 +256,11 @@ const sendPaginatedResponse = (res, data, total, page, limit) => {
   });
 };
 
-
-
 const getDateFilter = (query, field = "createdAt") => {
   const filter = {};
 
   const isValidDate = (value) => {
-    if (typeof value !== "string") return false;
-
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
       return false;
     }
 
@@ -413,9 +283,7 @@ const getDateFilter = (query, field = "createdAt") => {
         );
       }
 
-      dateFilter.$gte = new Date(
-        `${query.startDate}T00:00:00.000Z`
-      );
+      dateFilter.$gte = new Date(`${query.startDate}T00:00:00.000Z`);
     }
 
     if (query.endDate) {
@@ -426,9 +294,7 @@ const getDateFilter = (query, field = "createdAt") => {
         );
       }
 
-      dateFilter.$lte = new Date(
-        `${query.endDate}T23:59:59.999Z`
-      );
+      dateFilter.$lte = new Date(`${query.endDate}T23:59:59.999Z`);
     }
 
     if (
@@ -448,23 +314,42 @@ const getDateFilter = (query, field = "createdAt") => {
   return filter;
 };
 
+const getDoctorDetails = async (doctorId, projection = {}) => {
+  return Doctor.findOne(
+    { _id: doctorId },
+    { projection }
+  );
+};
 
+const attachDoctorDetails = async (patients, projection = {}) => {
+  if (!patients.length) return patients;
 
-const isValidString = (value, maxLength = 200) =>
-  typeof value === "string" &&
-  value.trim().length > 0 &&
-  value.trim().length <= maxLength;
+  const doctorIds = [
+    ...new Map(
+      patients
+        .filter((patient) => patient.doctorId instanceof ObjectId)
+        .map((patient) => [patient.doctorId.toString(), patient.doctorId])
+    ).values(),
+  ];
 
-const createHttpError = (message, status = 400) => {
-  const error = new Error(message);
-  error.status = status;
-  return error;
+  const doctors = await Doctor.find(
+    { _id: { $in: doctorIds } },
+    { projection }
+  ).toArray();
+
+  const doctorMap = new Map(
+    doctors.map((doctor) => [doctor._id.toString(), doctor])
+  );
+
+  return patients.map((patient) => ({
+    ...patient,
+    doctorId: doctorMap.get(patient.doctorId?.toString()) || null,
+  }));
 };
 
 // ==========================================
 // EMAIL SERVICE
 // ==========================================
-
 
 const sendVerificationEmail = async (email, token) => {
   if (!resend || !EMAIL_FROM) {
@@ -507,7 +392,6 @@ const sendVerificationEmail = async (email, token) => {
   }
 };
 
-
 // ==========================================
 // JWT SESSION HELPERS
 // ==========================================
@@ -543,7 +427,6 @@ const clearAuthCookie = (res) => {
 // AUTHENTICATION MIDDLEWARE
 // ==========================================
 
-
 const authenticateAdmin = async (req, res, next) => {
   try {
     const token = req.cookies?.token;
@@ -574,8 +457,18 @@ const authenticateAdmin = async (req, res, next) => {
       });
     }
 
-    const admin = await Admin.findById(decoded.id).select(
-      "_id email role isActive isEmailVerified sessionVersion"
+    const admin = await Admin.findOne(
+      { _id: toObjectId(decoded.id) },
+      {
+        projection: {
+          _id: 1,
+          email: 1,
+          role: 1,
+          isActive: 1,
+          isEmailVerified: 1,
+          sessionVersion: 1,
+        },
+      }
     );
 
     if (
@@ -613,11 +506,9 @@ const authenticateAdmin = async (req, res, next) => {
   }
 };
 
-
 // ==========================================
 // ROLE AUTHORIZATION
 // ==========================================
-
 
 const requireRole = (...roles) => {
   return (req, res, next) => {
@@ -632,7 +523,6 @@ const requireRole = (...roles) => {
   };
 };
 
-
 // ==========================================
 // HEALTH CHECK
 // ==========================================
@@ -644,25 +534,33 @@ app.get("/", (req, res) => {
   });
 });
 
-app.get("/api/health", (req, res) => {
-  res.status(200).json({
-    success: true,
-    database:
-      mongoose.connection.readyState === 1 ? "connected" : "disconnected",
-  });
+app.get("/api/health", async (req, res) => {
+  try {
+    await db.command({ ping: 1 });
+
+    return res.status(200).json({
+      success: true,
+      database: "connected",
+    });
+  } catch (error) {
+    return res.status(503).json({
+      success: false,
+      database: "disconnected",
+      message: "Database service temporarily unavailable.",
+    });
+  }
 });
 
 // ==========================================
 // EMAIL VERIFICATION
 // ==========================================
 
-
 app.post(
   "/api/auth/verify-email",
   verificationLimiter,
   async (req, res, next) => {
     try {
-      const { token } = req.body;
+      const { token } = req.body || {};
 
       if (typeof token !== "string" || !/^[a-f0-9]{64}$/i.test(token)) {
         return res.status(400).json({
@@ -676,20 +574,29 @@ app.post(
       const admin = await Admin.findOne({
         verificationTokenHash: tokenHash,
         verificationTokenExpires: { $gt: new Date() },
-      }).select("+verificationTokenHash +verificationTokenExpires");
+      });
 
       if (!admin || !admin.isActive) {
         return res.status(400).json({
           success: false,
-          message: "Invalid or expired verification link. Request a new verification email.",
+          message:
+            "Invalid or expired verification link. Request a new verification email.",
         });
       }
 
-      admin.isEmailVerified = true;
-      admin.verificationTokenHash = undefined;
-      admin.verificationTokenExpires = undefined;
-
-      await admin.save();
+      await Admin.updateOne(
+        { _id: admin._id },
+        {
+          $set: {
+            isEmailVerified: true,
+            updatedAt: new Date(),
+          },
+          $unset: {
+            verificationTokenHash: "",
+            verificationTokenExpires: "",
+          },
+        }
+      );
 
       return res.status(200).json({
         success: true,
@@ -700,7 +607,6 @@ app.post(
     }
   }
 );
-
 
 // ==========================================
 // RESEND VERIFICATION EMAIL
@@ -723,9 +629,7 @@ app.post(
         });
       }
 
-      const admin = await Admin.findOne({ email }).select(
-        "+verificationTokenHash +verificationTokenExpires"
-      );
+      const admin = await Admin.findOne({ email });
 
       const response = {
         success: true,
@@ -739,19 +643,26 @@ app.post(
 
       const token = generateVerificationToken();
 
-      admin.verificationTokenHash = hashVerificationToken(token);
-      admin.verificationTokenExpires = new Date(
-        Date.now() + 30 * 60 * 1000
+      await Admin.updateOne(
+        { _id: admin._id },
+        {
+          $set: {
+            verificationTokenHash: hashVerificationToken(token),
+            verificationTokenExpires: new Date(
+              Date.now() + 30 * 60 * 1000
+            ),
+            updatedAt: new Date(),
+          },
+        }
       );
-
-      await admin.save();
 
       const sent = await sendVerificationEmail(email, token);
 
       if (!sent) {
         return res.status(503).json({
           success: false,
-          message: "Unable to send verification email. Try again later.",
+          message:
+            "Unable to send verification email. Try again later.",
         });
       }
 
@@ -787,7 +698,7 @@ app.post("/api/auth/login", loginLimiter, async (req, res, next) => {
       });
     }
 
-    const admin = await Admin.findOne({ email }).select("+passwordHash");
+    const admin = await Admin.findOne({ email });
 
     if (!admin) {
       return res.status(401).json({
@@ -823,8 +734,19 @@ app.post("/api/auth/login", loginLimiter, async (req, res, next) => {
       });
     }
 
-    admin.lastLoginAt = new Date();
-    await admin.save();
+    const now = new Date();
+
+    await Admin.updateOne(
+      { _id: admin._id },
+      {
+        $set: {
+          lastLoginAt: now,
+          updatedAt: now,
+        },
+      }
+    );
+
+    admin.lastLoginAt = now;
 
     const token = createAdminToken(admin);
 
@@ -917,9 +839,7 @@ app.patch(
         });
       }
 
-      const admin = await Admin.findById(req.admin._id).select(
-        "+passwordHash"
-      );
+      const admin = await Admin.findOne({ _id: req.admin._id });
 
       if (!admin) {
         return res.status(404).json({
@@ -948,15 +868,24 @@ app.patch(
       if (samePassword) {
         return res.status(400).json({
           success: false,
-          message: "New password must be different from the current password.",
+          message:
+            "New password must be different from the current password.",
         });
       }
 
-      admin.passwordHash = await bcrypt.hash(newPassword, 12);
-      admin.passwordChangedAt = new Date();
-      admin.sessionVersion += 1;
-
-      await admin.save();
+      await Admin.updateOne(
+        { _id: admin._id },
+        {
+          $set: {
+            passwordHash: await bcrypt.hash(newPassword, 12),
+            passwordChangedAt: new Date(),
+            updatedAt: new Date(),
+          },
+          $inc: {
+            sessionVersion: 1,
+          },
+        }
+      );
 
       clearAuthCookie(res);
 
@@ -974,7 +903,7 @@ app.patch(
 // DOCTOR ROUTES
 // ==========================================
 
-// Create Doctor
+// CREATE DOCTOR
 
 app.post(
   "/api/doctors",
@@ -998,18 +927,27 @@ app.post(
         });
       }
 
-      const doctor = await Doctor.create({
+      const now = new Date();
+
+      const doctor = {
         name: name.trim(),
         specialization: specialization.trim(),
         hospital: hospital.trim(),
         phone: phone.trim(),
         email: email.trim().toLowerCase(),
-      });
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const result = await Doctor.insertOne(doctor);
 
       return res.status(201).json({
         success: true,
         message: "Doctor created successfully",
-        doctor,
+        doctor: {
+          ...doctor,
+          _id: result.insertedId,
+        },
       });
     } catch (error) {
       next(error);
@@ -1017,110 +955,105 @@ app.post(
   }
 );
 
+// GET ALL DOCTORS
 
-// Get All Doctors
-app.get(
-  "/api/doctors",
-  authenticateAdmin,
-  async (req, res, next) => {
-    try {
-      const { page, limit, skip } = getPagination(req.query);
-      const filter = { ...getDateFilter(req.query) };
+app.get("/api/doctors", authenticateAdmin, async (req, res, next) => {
+  try {
+    const { page, limit, skip } = getPagination(req.query);
+    const filter = { ...getDateFilter(req.query) };
 
-      if (req.query.search !== undefined) {
-        if (
-          typeof req.query.search !== "string" ||
-          req.query.search.length > 100
-        ) {
-          return res.status(400).json({
-            success: false,
-            message: "Invalid search query.",
-          });
-        }
-
-        const search = escapeRegex(req.query.search.trim());
-
-        if (search) {
-          filter.$or = [
-            { name: { $regex: search, $options: "i" } },
-            { email: { $regex: search, $options: "i" } },
-            { specialization: { $regex: search, $options: "i" } },
-            { hospital: { $regex: search, $options: "i" } },
-          ];
-        }
-      }
-
-      if (req.query.specialization !== undefined) {
-        if (
-          typeof req.query.specialization !== "string" ||
-          req.query.specialization.length > 100
-        ) {
-          return res.status(400).json({
-            success: false,
-            message: "Invalid specialization filter.",
-          });
-        }
-
-        filter.specialization = {
-          $regex: escapeRegex(req.query.specialization.trim()),
-          $options: "i",
-        };
-      }
-
-      const [doctors, total] = await Promise.all([
-        Doctor.find(filter)
-          .sort({ createdAt: -1 })
-          .skip(skip)
-          .limit(limit)
-          .lean(),
-        Doctor.countDocuments(filter),
-      ]);
-
-      return sendPaginatedResponse(res, doctors, total, page, limit);
-    } catch (error) {
-      next(error);
-    }
-  }
-);
-
-// Get Single Doctor
-app.get(
-  "/api/doctors/:id",
-  authenticateAdmin,
-  async (req, res, next) => {
-    try {
-      if (!isValidId(req.params.id)) {
+    if (req.query.search !== undefined) {
+      if (
+        typeof req.query.search !== "string" ||
+        req.query.search.length > 100
+      ) {
         return res.status(400).json({
           success: false,
-          message: "Invalid doctor ID.",
+          message: "Invalid search query.",
         });
       }
 
-      const doctor = await Doctor.findById(req.params.id).lean();
+      const search = escapeRegex(req.query.search.trim());
 
-      if (!doctor) {
-        return res.status(404).json({
-          success: false,
-          message: "Doctor not found.",
-        });
+      if (search) {
+        filter.$or = [
+          { name: { $regex: search, $options: "i" } },
+          { email: { $regex: search, $options: "i" } },
+          { specialization: { $regex: search, $options: "i" } },
+          { hospital: { $regex: search, $options: "i" } },
+        ];
       }
-
-      const patientCount = await Patient.countDocuments({
-        doctorId: doctor._id,
-      });
-
-      return res.status(200).json({
-        success: true,
-        doctor,
-        patientCount,
-      });
-    } catch (error) {
-      next(error);
     }
-  }
-);
 
-// Update Doctor
+    if (req.query.specialization !== undefined) {
+      if (
+        typeof req.query.specialization !== "string" ||
+        req.query.specialization.length > 100
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid specialization filter.",
+        });
+      }
+
+      filter.specialization = {
+        $regex: escapeRegex(req.query.specialization.trim()),
+        $options: "i",
+      };
+    }
+
+    const [doctors, total] = await Promise.all([
+      Doctor.find(filter)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray(),
+      Doctor.countDocuments(filter),
+    ]);
+
+    return sendPaginatedResponse(res, doctors, total, page, limit);
+  } catch (error) {
+    next(error);
+  }
+});
+
+// GET SINGLE DOCTOR
+
+app.get("/api/doctors/:id", authenticateAdmin, async (req, res, next) => {
+  try {
+    if (!isValidId(req.params.id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid doctor ID.",
+      });
+    }
+
+    const doctor = await Doctor.findOne({
+      _id: toObjectId(req.params.id),
+    });
+
+    if (!doctor) {
+      return res.status(404).json({
+        success: false,
+        message: "Doctor not found.",
+      });
+    }
+
+    const patientCount = await Patient.countDocuments({
+      doctorId: doctor._id,
+    });
+
+    return res.status(200).json({
+      success: true,
+      doctor,
+      patientCount,
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// UPDATE DOCTOR
 
 app.patch(
   "/api/doctors/:id",
@@ -1167,7 +1100,7 @@ app.patch(
         }
       }
 
-      if (Object.keys(updates).length === 0) {
+      if (!Object.keys(updates).length) {
         return res.status(400).json({
           success: false,
           message: "No valid fields provided for update.",
@@ -1185,18 +1118,23 @@ app.patch(
         }
       }
 
-      const doctor = await Doctor.findByIdAndUpdate(
-        req.params.id,
-        { $set: updates },
-        { new: true, runValidators: true }
+      updates.updatedAt = new Date();
+
+      const id = toObjectId(req.params.id);
+
+      const result = await Doctor.updateOne(
+        { _id: id },
+        { $set: updates }
       );
 
-      if (!doctor) {
+      if (!result.matchedCount) {
         return res.status(404).json({
           success: false,
           message: "Doctor not found.",
         });
       }
+
+      const doctor = await Doctor.findOne({ _id: id });
 
       return res.status(200).json({
         success: true,
@@ -1209,8 +1147,8 @@ app.patch(
   }
 );
 
+// DELETE DOCTOR
 
-// Delete Doctor
 app.delete(
   "/api/doctors/:id",
   authenticateAdmin,
@@ -1224,7 +1162,9 @@ app.delete(
         });
       }
 
-      const doctor = await Doctor.findById(req.params.id);
+      const id = toObjectId(req.params.id);
+
+      const doctor = await Doctor.findOne({ _id: id });
 
       if (!doctor) {
         return res.status(404).json({
@@ -1234,7 +1174,7 @@ app.delete(
       }
 
       const patientCount = await Patient.countDocuments({
-        doctorId: doctor._id,
+        doctorId: id,
       });
 
       if (patientCount > 0) {
@@ -1246,7 +1186,7 @@ app.delete(
         });
       }
 
-      await Doctor.deleteOne({ _id: doctor._id });
+      await Doctor.deleteOne({ _id: id });
 
       return res.status(200).json({
         success: true,
@@ -1258,7 +1198,8 @@ app.delete(
   }
 );
 
-// Get Doctor's Patients
+// GET DOCTOR'S PATIENTS
+
 app.get(
   "/api/doctors/:id/patients",
   authenticateAdmin,
@@ -1271,7 +1212,12 @@ app.get(
         });
       }
 
-      const doctor = await Doctor.findById(req.params.id).select("_id");
+      const doctorId = toObjectId(req.params.id);
+
+      const doctor = await Doctor.findOne(
+        { _id: doctorId },
+        { projection: { _id: 1 } }
+      );
 
       if (!doctor) {
         return res.status(404).json({
@@ -1283,7 +1229,7 @@ app.get(
       const { page, limit, skip } = getPagination(req.query);
 
       const filter = {
-        doctorId: doctor._id,
+        doctorId,
         ...getDateFilter(req.query),
       };
 
@@ -1313,19 +1259,30 @@ app.get(
           .sort({ createdAt: -1 })
           .skip(skip)
           .limit(limit)
-          .populate("doctorId", "name specialization hospital")
-          .lean(),
+          .toArray(),
         Patient.countDocuments(filter),
       ]);
 
-      return sendPaginatedResponse(res, patients, total, page, limit);
+      const populatedPatients = await attachDoctorDetails(patients, {
+        name: 1,
+        specialization: 1,
+        hospital: 1,
+      });
+
+      return sendPaginatedResponse(
+        res,
+        populatedPatients,
+        total,
+        page,
+        limit
+      );
     } catch (error) {
       next(error);
     }
   }
 );
 
-// Create Patient Under a Doctor
+// CREATE PATIENT UNDER A DOCTOR
 
 app.post(
   "/api/doctors/:id/patients",
@@ -1340,7 +1297,12 @@ app.post(
         });
       }
 
-      const doctor = await Doctor.findById(req.params.id).select("_id");
+      const doctorId = toObjectId(req.params.id);
+
+      const doctor = await Doctor.findOne(
+        { _id: doctorId },
+        { projection: { _id: 1 } }
+      );
 
       if (!doctor) {
         return res.status(404).json({
@@ -1385,23 +1347,33 @@ app.post(
       ) {
         return res.status(400).json({
           success: false,
-          message: "Patient age must be a whole number between 0 and 150.",
+          message:
+            "Patient age must be a whole number between 0 and 150.",
         });
       }
 
-      const patient = await Patient.create({
+      const now = new Date();
+
+      const patient = {
         name: name.trim(),
         age: patientAge,
         gender,
         phone: phone.trim(),
         condition: condition.trim(),
-        doctorId: doctor._id,
-      });
+        doctorId,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const result = await Patient.insertOne(patient);
 
       return res.status(201).json({
         success: true,
         message: "Patient added to doctor successfully",
-        patient,
+        patient: {
+          ...patient,
+          _id: result.insertedId,
+        },
       });
     } catch (error) {
       next(error);
@@ -1413,7 +1385,7 @@ app.post(
 // PATIENT ROUTES
 // ==========================================
 
-// Create Patient
+// CREATE PATIENT
 
 app.post(
   "/api/patients",
@@ -1467,11 +1439,17 @@ app.post(
       ) {
         return res.status(400).json({
           success: false,
-          message: "Patient age must be a whole number between 0 and 150.",
+          message:
+            "Patient age must be a whole number between 0 and 150.",
         });
       }
 
-      const doctor = await Doctor.findById(doctorId).select("_id");
+      const doctorObjectId = toObjectId(doctorId);
+
+      const doctor = await Doctor.findOne(
+        { _id: doctorObjectId },
+        { projection: { _id: 1 } }
+      );
 
       if (!doctor) {
         return res.status(404).json({
@@ -1480,19 +1458,28 @@ app.post(
         });
       }
 
-      const patient = await Patient.create({
+      const now = new Date();
+
+      const patient = {
         name: name.trim(),
         age: patientAge,
         gender,
         phone: phone.trim(),
         condition: condition.trim(),
-        doctorId: doctor._id,
-      });
+        doctorId: doctorObjectId,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const result = await Patient.insertOne(patient);
 
       return res.status(201).json({
         success: true,
         message: "Patient created successfully",
-        patient,
+        patient: {
+          ...patient,
+          _id: result.insertedId,
+        },
       });
     } catch (error) {
       next(error);
@@ -1500,80 +1487,89 @@ app.post(
   }
 );
 
-// Get All Patients
-app.get(
-  "/api/patients",
-  authenticateAdmin,
-  async (req, res, next) => {
-    try {
-      const { page, limit, skip } = getPagination(req.query);
+// GET ALL PATIENTS
 
-      const filter = {
-        ...getDateFilter(req.query),
-      };
+app.get("/api/patients", authenticateAdmin, async (req, res, next) => {
+  try {
+    const { page, limit, skip } = getPagination(req.query);
 
-      if (req.query.search !== undefined) {
-        if (
-          typeof req.query.search !== "string" ||
-          req.query.search.length > 100
-        ) {
-          return res.status(400).json({
-            success: false,
-            message: "Invalid search query.",
-          });
-        }
+    const filter = {
+      ...getDateFilter(req.query),
+    };
 
-        const search = escapeRegex(req.query.search.trim());
-
-        if (search) {
-          filter.$or = [
-            { name: { $regex: search, $options: "i" } },
-            { phone: { $regex: search, $options: "i" } },
-            { condition: { $regex: search, $options: "i" } },
-          ];
-        }
+    if (req.query.search !== undefined) {
+      if (
+        typeof req.query.search !== "string" ||
+        req.query.search.length > 100
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid search query.",
+        });
       }
 
-      if (req.query.gender !== undefined) {
-        if (!["Male", "Female", "Other"].includes(req.query.gender)) {
-          return res.status(400).json({
-            success: false,
-            message: "Invalid gender filter.",
-          });
-        }
+      const search = escapeRegex(req.query.search.trim());
 
-        filter.gender = req.query.gender;
+      if (search) {
+        filter.$or = [
+          { name: { $regex: search, $options: "i" } },
+          { phone: { $regex: search, $options: "i" } },
+          { condition: { $regex: search, $options: "i" } },
+        ];
       }
-
-      if (req.query.doctorId !== undefined) {
-        if (!isValidId(req.query.doctorId)) {
-          return res.status(400).json({
-            success: false,
-            message: "Invalid doctor ID.",
-          });
-        }
-
-        filter.doctorId = req.query.doctorId;
-      }
-
-      const [patients, total] = await Promise.all([
-        Patient.find(filter)
-          .populate("doctorId", "name specialization hospital")
-          .sort({ createdAt: -1 })
-          .skip(skip)
-          .limit(limit)
-          .lean(),
-        Patient.countDocuments(filter),
-      ]);
-
-      return sendPaginatedResponse(res, patients, total, page, limit);
-    } catch (error) {
-      next(error);
     }
-  }
-);
 
-// Get Single Patient
+    if (req.query.gender !== undefined) {
+      if (!["Male", "Female", "Other"].includes(req.query.gender)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid gender filter.",
+        });
+      }
+
+      filter.gender = req.query.gender;
+    }
+
+    if (req.query.doctorId !== undefined) {
+      if (!isValidId(req.query.doctorId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid doctor ID.",
+        });
+      }
+
+      filter.doctorId = toObjectId(req.query.doctorId);
+    }
+
+    const [patients, total] = await Promise.all([
+      Patient.find(filter)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray(),
+      Patient.countDocuments(filter),
+    ]);
+
+    const populatedPatients = await attachDoctorDetails(patients, {
+      name: 1,
+      specialization: 1,
+      hospital: 1,
+    });
+
+    return sendPaginatedResponse(
+      res,
+      populatedPatients,
+      total,
+      page,
+      limit
+    );
+  } catch (error) {
+    next(error);
+  }
+});
+
+// GET SINGLE PATIENT
+
 app.get(
   "/api/patients/:id",
   authenticateAdmin,
@@ -1586,12 +1582,9 @@ app.get(
         });
       }
 
-      const patient = await Patient.findById(req.params.id)
-        .populate(
-          "doctorId",
-          "name specialization hospital phone email"
-        )
-        .lean();
+      const patient = await Patient.findOne({
+        _id: toObjectId(req.params.id),
+      });
 
       if (!patient) {
         return res.status(404).json({
@@ -1600,9 +1593,20 @@ app.get(
         });
       }
 
+      const populatedPatients = await attachDoctorDetails(
+        [patient],
+        {
+          name: 1,
+          specialization: 1,
+          hospital: 1,
+          phone: 1,
+          email: 1,
+        }
+      );
+
       return res.status(200).json({
         success: true,
-        patient,
+        patient: populatedPatients[0],
       });
     } catch (error) {
       next(error);
@@ -1610,7 +1614,7 @@ app.get(
   }
 );
 
-// Update Patient
+// UPDATE PATIENT
 
 app.patch(
   "/api/patients/:id",
@@ -1642,7 +1646,7 @@ app.patch(
         }
       }
 
-      if (Object.keys(updates).length === 0) {
+      if (!Object.keys(updates).length) {
         return res.status(400).json({
           success: false,
           message: "No valid fields provided for update.",
@@ -1704,7 +1708,8 @@ app.patch(
         ) {
           return res.status(400).json({
             success: false,
-            message: "Patient age must be a whole number between 0 and 150.",
+            message:
+              "Patient age must be a whole number between 0 and 150.",
           });
         }
 
@@ -1734,7 +1739,12 @@ app.patch(
           });
         }
 
-        const doctor = await Doctor.findById(updates.doctorId).select("_id");
+        const doctorObjectId = toObjectId(updates.doctorId);
+
+        const doctor = await Doctor.findOne(
+          { _id: doctorObjectId },
+          { projection: { _id: 1 } }
+        );
 
         if (!doctor) {
           return res.status(404).json({
@@ -1743,26 +1753,40 @@ app.patch(
           });
         }
 
-        updates.doctorId = doctor._id;
+        updates.doctorId = doctorObjectId;
       }
 
-      const patient = await Patient.findByIdAndUpdate(
-        req.params.id,
-        { $set: updates },
-        { new: true, runValidators: true }
-      ).populate("doctorId", "name specialization hospital");
+      updates.updatedAt = new Date();
 
-      if (!patient) {
+      const id = toObjectId(req.params.id);
+
+      const result = await Patient.updateOne(
+        { _id: id },
+        { $set: updates }
+      );
+
+      if (!result.matchedCount) {
         return res.status(404).json({
           success: false,
           message: "Patient not found.",
         });
       }
 
+      const patient = await Patient.findOne({ _id: id });
+
+      const populatedPatients = await attachDoctorDetails(
+        [patient],
+        {
+          name: 1,
+          specialization: 1,
+          hospital: 1,
+        }
+      );
+
       return res.status(200).json({
         success: true,
         message: "Patient updated successfully",
-        patient,
+        patient: populatedPatients[0],
       });
     } catch (error) {
       next(error);
@@ -1770,8 +1794,8 @@ app.patch(
   }
 );
 
+// DELETE PATIENT
 
-// Delete Patient
 app.delete(
   "/api/patients/:id",
   authenticateAdmin,
@@ -1785,9 +1809,11 @@ app.delete(
         });
       }
 
-      const patient = await Patient.findByIdAndDelete(req.params.id);
+      const result = await Patient.deleteOne({
+        _id: toObjectId(req.params.id),
+      });
 
-      if (!patient) {
+      if (!result.deletedCount) {
         return res.status(404).json({
           success: false,
           message: "Patient not found.",
@@ -1808,7 +1834,6 @@ app.delete(
 // DASHBOARD ROUTES
 // ==========================================
 
-
 app.get(
   "/api/dashboard/stats",
   authenticateAdmin,
@@ -1822,32 +1847,46 @@ app.get(
         patientsPerDoctor,
         monthlyPatients,
       ] = await Promise.all([
-        // Total doctors
         Doctor.countDocuments(),
 
-        // Total patients
         Patient.countDocuments(),
 
-        // Recently added doctors
-        Doctor.find()
+        Doctor.find(
+          {},
+          {
+            projection: {
+              name: 1,
+              specialization: 1,
+              hospital: 1,
+              createdAt: 1,
+            },
+          }
+        )
           .sort({ createdAt: -1 })
           .limit(5)
-          .select("name specialization hospital createdAt")
-          .lean(),
+          .toArray(),
 
-        // Recently added patients with assigned doctor
-        Patient.find()
+        Patient.find(
+          {},
+          {
+            projection: {
+              name: 1,
+              age: 1,
+              gender: 1,
+              condition: 1,
+              doctorId: 1,
+              createdAt: 1,
+            },
+          }
+        )
           .sort({ createdAt: -1 })
           .limit(5)
-          .populate("doctorId", "name")
-          .select("name age gender condition doctorId createdAt")
-          .lean(),
+          .toArray(),
 
-        // Patient count for every doctor, including doctors with zero patients
         Doctor.aggregate([
           {
             $lookup: {
-              from: Patient.collection.name,
+              from: "patients",
               let: { doctorId: "$_id" },
               pipeline: [
                 {
@@ -1887,9 +1926,8 @@ app.get(
           {
             $limit: 20,
           },
-        ]),
+        ]).toArray(),
 
-        // All-time monthly patient registration statistics
         Patient.aggregate([
           {
             $group: {
@@ -1914,8 +1952,13 @@ app.get(
               patientCount: 1,
             },
           },
-        ]),
+        ]).toArray(),
       ]);
+
+      const populatedRecentPatients = await attachDoctorDetails(
+        recentPatients,
+        { name: 1 }
+      );
 
       return res.status(200).json({
         success: true,
@@ -1926,7 +1969,7 @@ app.get(
         patientsPerDoctor,
         monthlyPatients,
         recentDoctors,
-        recentPatients,
+        recentPatients: populatedRecentPatients,
       });
     } catch (error) {
       next(error);
@@ -1934,18 +1977,13 @@ app.get(
   }
 );
 
-
 // ==========================================
 // INITIAL ADMIN SEED
 // ==========================================
 
-
 const seedAdmin = async () => {
   const email = process.env.ADMIN_EMAIL?.trim().toLowerCase();
   const password = process.env.ADMIN_PASSWORD;
-
-  // Temporary debugging
-  
 
   if (!isValidEmail(email)) {
     throw new Error("ADMIN_EMAIL is invalid.");
@@ -1955,31 +1993,52 @@ const seedAdmin = async () => {
     throw new Error("ADMIN_PASSWORD must be at least 12 characters.");
   }
 
-  let admin = await Admin.findOne({ email }).select(
-    "+passwordHash +verificationTokenHash +verificationTokenExpires"
-  );
+  let admin = await Admin.findOne({ email });
 
   if (!admin) {
     const passwordHash = await bcrypt.hash(password, 12);
+    const now = new Date();
 
-    admin = await Admin.create({
+    const newAdmin = {
       email,
       passwordHash,
       role: "super_admin",
       isActive: true,
       isEmailVerified: false,
-    });
+      sessionVersion: 0,
+      lastLoginAt: null,
+      passwordChangedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const result = await Admin.insertOne(newAdmin);
+
+    admin = {
+      ...newAdmin,
+      _id: result.insertedId,
+    };
 
     console.log("Initial admin account created.");
   } else {
-  console.log("Existing admin account found.");
+    console.log("Existing admin account found.");
 
-  if (admin.role !== "super_admin") {
-    admin.role = "super_admin";
-    await admin.save();
-    console.log("Configured admin promoted to super_admin.");
+    if (admin.role !== "super_admin") {
+      await Admin.updateOne(
+        { _id: admin._id },
+        {
+          $set: {
+            role: "super_admin",
+            updatedAt: new Date(),
+          },
+        }
+      );
+
+      admin.role = "super_admin";
+
+      console.log("Configured admin promoted to super_admin.");
+    }
   }
-}
 
   if (!admin.isEmailVerified) {
     const existingTokenIsValid =
@@ -1990,12 +2049,18 @@ const seedAdmin = async () => {
     if (!existingTokenIsValid) {
       const token = generateVerificationToken();
 
-      admin.verificationTokenHash = hashVerificationToken(token);
-      admin.verificationTokenExpires = new Date(
-        Date.now() + 30 * 60 * 1000
+      await Admin.updateOne(
+        { _id: admin._id },
+        {
+          $set: {
+            verificationTokenHash: hashVerificationToken(token),
+            verificationTokenExpires: new Date(
+              Date.now() + 30 * 60 * 1000
+            ),
+            updatedAt: new Date(),
+          },
+        }
       );
-
-      await admin.save();
 
       const sent = await sendVerificationEmail(email, token);
 
@@ -2012,9 +2077,11 @@ const seedAdmin = async () => {
   }
 };
 
+// ==========================================
+// ADMIN MANAGEMENT
+// ==========================================
 
-
-
+// CREATE ADMIN
 
 app.post(
   "/api/admins",
@@ -2024,7 +2091,6 @@ app.post(
     try {
       const { email, password, role } = req.body || {};
 
-      // Validate email
       if (
         typeof email !== "string" ||
         !isValidEmail(email.trim()) ||
@@ -2036,7 +2102,6 @@ app.post(
         });
       }
 
-      // Validate password
       if (
         typeof password !== "string" ||
         password.length < 12 ||
@@ -2053,7 +2118,6 @@ app.post(
         });
       }
 
-      // Only admin and viewer roles can be created
       if (!["admin", "viewer"].includes(role)) {
         return res.status(400).json({
           success: false,
@@ -2063,9 +2127,10 @@ app.post(
 
       const normalizedEmail = email.trim().toLowerCase();
 
-      const existingAdmin = await Admin.findOne({
-        email: normalizedEmail,
-      }).select("_id");
+      const existingAdmin = await Admin.findOne(
+        { email: normalizedEmail },
+        { projection: { _id: 1 } }
+      );
 
       if (existingAdmin) {
         return res.status(409).json({
@@ -2076,18 +2141,26 @@ app.post(
 
       const passwordHash = await bcrypt.hash(password, 12);
       const token = generateVerificationToken();
+      const now = new Date();
 
-      const admin = await Admin.create({
+      const adminData = {
         email: normalizedEmail,
         passwordHash,
         role,
         isActive: true,
         isEmailVerified: false,
+        sessionVersion: 0,
         verificationTokenHash: hashVerificationToken(token),
         verificationTokenExpires: new Date(
           Date.now() + 30 * 60 * 1000
         ),
-      });
+        lastLoginAt: null,
+        passwordChangedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const result = await Admin.insertOne(adminData);
 
       const emailSent = await sendVerificationEmail(
         normalizedEmail,
@@ -2100,11 +2173,11 @@ app.post(
           ? "Admin account created. Verification email sent."
           : "Admin account created, but verification email could not be sent. Please resend verification.",
         admin: {
-          id: admin._id,
-          email: admin.email,
-          role: admin.role,
-          isActive: admin.isActive,
-          isEmailVerified: admin.isEmailVerified,
+          id: result.insertedId,
+          email: normalizedEmail,
+          role,
+          isActive: true,
+          isEmailVerified: false,
         },
         emailSent,
       });
@@ -2121,7 +2194,7 @@ app.post(
   }
 );
 
-
+// GET ALL ADMINS
 
 app.get(
   "/api/admins",
@@ -2129,12 +2202,22 @@ app.get(
   requireRole("super_admin"),
   async (req, res, next) => {
     try {
-      const admins = await Admin.find()
-        .select(
-          "_id email role isActive isEmailVerified lastLoginAt createdAt"
-        )
+      const admins = await Admin.find(
+        {},
+        {
+          projection: {
+            _id: 1,
+            email: 1,
+            role: 1,
+            isActive: 1,
+            isEmailVerified: 1,
+            lastLoginAt: 1,
+            createdAt: 1,
+          },
+        }
+      )
         .sort({ createdAt: -1 })
-        .lean();
+        .toArray();
 
       return res.status(200).json({
         success: true,
@@ -2147,6 +2230,7 @@ app.get(
   }
 );
 
+// UPDATE ADMIN ROLE
 
 app.patch(
   "/api/admins/:id/role",
@@ -2171,27 +2255,45 @@ app.patch(
         });
       }
 
-      if (req.admin._id.toString() === id) {
+      const adminId = toObjectId(id);
+
+      if (req.admin._id.equals(adminId)) {
         return res.status(400).json({
           success: false,
           message: "You cannot change your own role.",
         });
       }
 
-      const admin = await Admin.findByIdAndUpdate(
-        id,
-        { $set: { role } },
-        { new: true, runValidators: true }
-      ).select(
-        "_id email role isActive isEmailVerified lastLoginAt"
+      const result = await Admin.updateOne(
+        { _id: adminId },
+        {
+          $set: {
+            role,
+            updatedAt: new Date(),
+          },
+        }
       );
 
-      if (!admin) {
+      if (!result.matchedCount) {
         return res.status(404).json({
           success: false,
           message: "Admin not found.",
         });
       }
+
+      const admin = await Admin.findOne(
+        { _id: adminId },
+        {
+          projection: {
+            _id: 1,
+            email: 1,
+            role: 1,
+            isActive: 1,
+            isEmailVerified: 1,
+            lastLoginAt: 1,
+          },
+        }
+      );
 
       return res.status(200).json({
         success: true,
@@ -2204,6 +2306,7 @@ app.patch(
   }
 );
 
+// UPDATE ADMIN STATUS
 
 app.patch(
   "/api/admins/:id/status",
@@ -2228,14 +2331,16 @@ app.patch(
         });
       }
 
-      if (req.admin._id.toString() === id) {
+      const adminId = toObjectId(id);
+
+      if (req.admin._id.equals(adminId)) {
         return res.status(400).json({
           success: false,
           message: "You cannot deactivate your own account.",
         });
       }
 
-      const admin = await Admin.findById(id);
+      const admin = await Admin.findOne({ _id: adminId });
 
       if (!admin) {
         return res.status(404).json({
@@ -2251,12 +2356,18 @@ app.patch(
         });
       }
 
-      admin.isActive = isActive;
-
-      // Immediately invalidate existing sessions
-      admin.sessionVersion += 1;
-
-      await admin.save();
+      await Admin.updateOne(
+        { _id: adminId },
+        {
+          $set: {
+            isActive,
+            updatedAt: new Date(),
+          },
+          $inc: {
+            sessionVersion: 1,
+          },
+        }
+      );
 
       return res.status(200).json({
         success: true,
@@ -2267,7 +2378,7 @@ app.patch(
           id: admin._id,
           email: admin.email,
           role: admin.role,
-          isActive: admin.isActive,
+          isActive,
         },
       });
     } catch (error) {
@@ -2275,7 +2386,6 @@ app.patch(
     }
   }
 );
-
 
 // ==========================================
 // 404 HANDLER
@@ -2292,32 +2402,11 @@ app.use((req, res) => {
 // GLOBAL ERROR HANDLER
 // ==========================================
 
-
 app.use((err, req, res, next) => {
   if (res.headersSent) {
     return next(err);
   }
 
-  // Mongoose validation errors
-  if (err.name === "ValidationError") {
-    return res.status(400).json({
-      success: false,
-      message: "Validation failed.",
-      errors: Object.values(err.errors).map(
-        (item) => item.message
-      ),
-    });
-  }
-
-  // Invalid MongoDB ObjectId or data type
-  if (err.name === "CastError") {
-    return res.status(400).json({
-      success: false,
-      message: "Invalid data format.",
-    });
-  }
-
-  // Duplicate MongoDB record
   if (err.code === 11000) {
     return res.status(409).json({
       success: false,
@@ -2325,10 +2414,10 @@ app.use((err, req, res, next) => {
     });
   }
 
-  // MongoDB connection errors
   if (
-    err.name === "MongooseServerSelectionError" ||
-    err.name === "MongoNetworkError"
+    err.name === "MongoServerSelectionError" ||
+    err.name === "MongoNetworkError" ||
+    err.name === "MongoTimeoutError"
   ) {
     console.error("Database connection error:", err.message);
 
@@ -2358,21 +2447,16 @@ app.use((err, req, res, next) => {
   });
 });
 
-
 // ==========================================
 // SERVER START
 // ==========================================
 
 let server;
+let isShuttingDown = false;
 
 const startServer = async () => {
   try {
-    await mongoose.connect(MONGODB_URI, {
-      dbName: "doctor_tracker",
-      serverSelectionTimeoutMS: 10000,
-    });
-
-    console.log("MongoDB connected successfully.");
+    await connectDatabase();
 
     await seedAdmin();
 
@@ -2382,6 +2466,8 @@ const startServer = async () => {
     });
   } catch (error) {
     console.error("Server startup failed:", error.message);
+
+    await client.close().catch(() => {});
     process.exit(1);
   }
 };
@@ -2389,8 +2475,6 @@ const startServer = async () => {
 // ==========================================
 // GRACEFUL SHUTDOWN
 // ==========================================
-
-let isShuttingDown = false;
 
 const shutdown = async (signal) => {
   if (isShuttingDown) return;
@@ -2408,7 +2492,7 @@ const shutdown = async (signal) => {
       });
     }
 
-    await mongoose.disconnect();
+    await client.close();
 
     console.log("Server shut down successfully.");
     process.exit(0);
