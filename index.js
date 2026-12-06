@@ -14,7 +14,7 @@ import { Resend } from "resend";
 dotenv.config();
 
 const app = express();
-
+app.set("trust proxy", 1);
 const PORT = Number(process.env.PORT) || 5000;
 const MONGODB_URI = process.env.MONGODB_URI;
 const JWT_SECRET = process.env.JWT_SECRET;
