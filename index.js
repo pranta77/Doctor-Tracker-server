@@ -8,23 +8,17 @@ import dotenv from "dotenv";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import rateLimit from "express-rate-limit";
-import crypto from "crypto";
-import { Resend } from "resend";
 
 dotenv.config();
 
 const app = express();
 app.set("trust proxy", 1);
+
 const PORT = Number(process.env.PORT) || 5000;
 const MONGODB_URI = process.env.MONGODB_URI;
 const JWT_SECRET = process.env.JWT_SECRET;
 const FRONTEND_URL = process.env.FRONTEND_URL || "http://localhost:3000";
-const EMAIL_FROM = process.env.EMAIL_FROM;
 const isProduction = process.env.NODE_ENV === "production";
-
-const resend = process.env.RESEND_API_KEY
-  ? new Resend(process.env.RESEND_API_KEY)
-  : null;
 
 // ==========================================
 // ENVIRONMENT VALIDATION
@@ -70,7 +64,6 @@ const connectDatabase = async () => {
 
   await Promise.all([
     Admin.createIndex({ email: 1 }, { unique: true }),
-    Admin.createIndex({ verificationTokenHash: 1 }),
     Admin.createIndex({ createdAt: -1 }),
 
     Doctor.createIndex({ name: 1 }),
@@ -148,7 +141,7 @@ app.use((req, res, next) => {
 const cookieOptions = {
   httpOnly: true,
   secure: isProduction,
-  sameSite: "lax",
+  sameSite: isProduction ? "none" : "lax",
   path: "/",
 };
 
@@ -164,17 +157,6 @@ const loginLimiter = rateLimit({
   message: {
     success: false,
     message: "Too many login attempts. Try again after one minute.",
-  },
-});
-
-const verificationLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: 5,
-  standardHeaders: "draft-8",
-  legacyHeaders: false,
-  message: {
-    success: false,
-    message: "Too many verification attempts. Try again later.",
   },
 });
 
@@ -207,12 +189,6 @@ const isValidEmail = (email) =>
 
 const escapeRegex = (value) =>
   value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-const generateVerificationToken = () =>
-  crypto.randomBytes(32).toString("hex");
-
-const hashVerificationToken = (token) =>
-  crypto.createHash("sha256").update(token).digest("hex");
 
 const isValidString = (value, maxLength = 200) =>
   typeof value === "string" &&
@@ -348,51 +324,6 @@ const attachDoctorDetails = async (patients, projection = {}) => {
 };
 
 // ==========================================
-// EMAIL SERVICE
-// ==========================================
-
-const sendVerificationEmail = async (email, token) => {
-  if (!resend || !EMAIL_FROM) {
-    console.error("Email service is not configured.");
-    return false;
-  }
-
-  const verificationUrl =
-    `${FRONTEND_URL}/verify-email?token=${encodeURIComponent(token)}`;
-
-  try {
-    const { error } = await resend.emails.send({
-      from: EMAIL_FROM,
-      to: email,
-      subject: "Verify Your Doctor Tracker Account",
-      html: `
-        <div style="font-family:Arial,sans-serif;max-width:600px;margin:auto;padding:30px;">
-          <h2 style="color:#0D9488;">Doctor Tracker</h2>
-          <h3>Verify Your Email Address</h3>
-          <p>Please open the page below to verify your admin account.</p>
-          <a href="${verificationUrl}"
-            style="display:inline-block;padding:12px 24px;background:#0D9488;color:white;text-decoration:none;border-radius:6px;">
-            Continue to Verification
-          </a>
-          <p>This link expires in 30 minutes.</p>
-          <p>If you did not request this email, ignore this message.</p>
-        </div>
-      `,
-    });
-
-    if (error) {
-      console.error("Email service error:", error.message);
-      return false;
-    }
-
-    return true;
-  } catch (error) {
-    console.error("Email sending failed:", error.message);
-    return false;
-  }
-};
-
-// ==========================================
 // JWT SESSION HELPERS
 // ==========================================
 
@@ -465,7 +396,7 @@ const authenticateAdmin = async (req, res, next) => {
           email: 1,
           role: 1,
           isActive: 1,
-          isEmailVerified: 1,
+        
           sessionVersion: 1,
         },
       }
@@ -474,7 +405,6 @@ const authenticateAdmin = async (req, res, next) => {
     if (
       !admin ||
       !admin.isActive ||
-      !admin.isEmailVerified ||
       admin.sessionVersion !== decoded.sessionVersion
     ) {
       clearAuthCookie(res);
@@ -552,128 +482,6 @@ app.get("/api/health", async (req, res) => {
 });
 
 // ==========================================
-// EMAIL VERIFICATION
-// ==========================================
-
-app.post(
-  "/api/auth/verify-email",
-  verificationLimiter,
-  async (req, res, next) => {
-    try {
-      const { token } = req.body || {};
-
-      if (typeof token !== "string" || !/^[a-f0-9]{64}$/i.test(token)) {
-        return res.status(400).json({
-          success: false,
-          message: "Invalid verification token.",
-        });
-      }
-
-      const tokenHash = hashVerificationToken(token);
-
-      const admin = await Admin.findOne({
-        verificationTokenHash: tokenHash,
-        verificationTokenExpires: { $gt: new Date() },
-      });
-
-      if (!admin || !admin.isActive) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Invalid or expired verification link. Request a new verification email.",
-        });
-      }
-
-      await Admin.updateOne(
-        { _id: admin._id },
-        {
-          $set: {
-            isEmailVerified: true,
-            updatedAt: new Date(),
-          },
-          $unset: {
-            verificationTokenHash: "",
-            verificationTokenExpires: "",
-          },
-        }
-      );
-
-      return res.status(200).json({
-        success: true,
-        message: "Email verified successfully. You can now log in.",
-      });
-    } catch (error) {
-      next(error);
-    }
-  }
-);
-
-// ==========================================
-// RESEND VERIFICATION EMAIL
-// ==========================================
-
-app.post(
-  "/api/auth/resend-verification",
-  verificationLimiter,
-  async (req, res, next) => {
-    try {
-      const email =
-        typeof req.body?.email === "string"
-          ? req.body.email.trim().toLowerCase()
-          : "";
-
-      if (!isValidEmail(email)) {
-        return res.status(400).json({
-          success: false,
-          message: "Please provide a valid email.",
-        });
-      }
-
-      const admin = await Admin.findOne({ email });
-
-      const response = {
-        success: true,
-        message:
-          "If the account requires verification, an email will be sent.",
-      };
-
-      if (!admin || admin.isEmailVerified || !admin.isActive) {
-        return res.status(200).json(response);
-      }
-
-      const token = generateVerificationToken();
-
-      await Admin.updateOne(
-        { _id: admin._id },
-        {
-          $set: {
-            verificationTokenHash: hashVerificationToken(token),
-            verificationTokenExpires: new Date(
-              Date.now() + 30 * 60 * 1000
-            ),
-            updatedAt: new Date(),
-          },
-        }
-      );
-
-      const sent = await sendVerificationEmail(email, token);
-
-      if (!sent) {
-        return res.status(503).json({
-          success: false,
-          message:
-            "Unable to send verification email. Try again later.",
-        });
-      }
-
-      return res.status(200).json(response);
-    } catch (error) {
-      next(error);
-    }
-  }
-);
-
-// ==========================================
 // ADMIN LOGIN
 // ==========================================
 
@@ -723,14 +531,6 @@ app.post("/api/auth/login", loginLimiter, async (req, res, next) => {
       return res.status(403).json({
         success: false,
         message: "Your account has been deactivated.",
-      });
-    }
-
-    if (!admin.isEmailVerified) {
-      return res.status(403).json({
-        success: false,
-        message: "Please verify your email before logging in.",
-        code: "EMAIL_NOT_VERIFIED",
       });
     }
 
@@ -1993,7 +1793,7 @@ const seedAdmin = async () => {
     throw new Error("ADMIN_PASSWORD must be at least 12 characters.");
   }
 
-  let admin = await Admin.findOne({ email });
+  const admin = await Admin.findOne({ email });
 
   if (!admin) {
     const passwordHash = await bcrypt.hash(password, 12);
@@ -2004,7 +1804,6 @@ const seedAdmin = async () => {
       passwordHash,
       role: "super_admin",
       isActive: true,
-      isEmailVerified: false,
       sessionVersion: 0,
       lastLoginAt: null,
       passwordChangedAt: null,
@@ -2012,68 +1811,25 @@ const seedAdmin = async () => {
       updatedAt: now,
     };
 
-    const result = await Admin.insertOne(newAdmin);
-
-    admin = {
-      ...newAdmin,
-      _id: result.insertedId,
-    };
+    await Admin.insertOne(newAdmin);
 
     console.log("Initial admin account created.");
   } else {
-    console.log("Existing admin account found.");
+    await Admin.updateOne(
+      { _id: admin._id },
+      {
+        $set: {
+          role: "super_admin",
+          updatedAt: new Date(),
+        },
+        $unset: {
+          verificationTokenHash: "",
+          verificationTokenExpires: "",
+        },
+      }
+    );
 
-    if (admin.role !== "super_admin") {
-      await Admin.updateOne(
-        { _id: admin._id },
-        {
-          $set: {
-            role: "super_admin",
-            updatedAt: new Date(),
-          },
-        }
-      );
-
-      admin.role = "super_admin";
-
-      console.log("Configured admin promoted to super_admin.");
-    }
-  }
-
-  if (!admin.isEmailVerified) {
-    const existingTokenIsValid =
-      admin.verificationTokenHash &&
-      admin.verificationTokenExpires &&
-      admin.verificationTokenExpires > new Date();
-
-    if (!existingTokenIsValid) {
-      const token = generateVerificationToken();
-
-      await Admin.updateOne(
-        { _id: admin._id },
-        {
-          $set: {
-            verificationTokenHash: hashVerificationToken(token),
-            verificationTokenExpires: new Date(
-              Date.now() + 30 * 60 * 1000
-            ),
-            updatedAt: new Date(),
-          },
-        }
-      );
-
-      const sent = await sendVerificationEmail(email, token);
-
-      console.log(
-        sent
-          ? "Admin verification email sent."
-          : "Admin verification email failed."
-      );
-    } else {
-      console.log("A valid admin verification token already exists.");
-    }
-  } else {
-    console.log("Admin email already verified.");
+    console.log("Existing admin account found and updated.");
   }
 };
 
@@ -2140,7 +1896,6 @@ app.post(
       }
 
       const passwordHash = await bcrypt.hash(password, 12);
-      const token = generateVerificationToken();
       const now = new Date();
 
       const adminData = {
@@ -2148,12 +1903,8 @@ app.post(
         passwordHash,
         role,
         isActive: true,
-        isEmailVerified: false,
+      
         sessionVersion: 0,
-        verificationTokenHash: hashVerificationToken(token),
-        verificationTokenExpires: new Date(
-          Date.now() + 30 * 60 * 1000
-        ),
         lastLoginAt: null,
         passwordChangedAt: null,
         createdAt: now,
@@ -2162,24 +1913,16 @@ app.post(
 
       const result = await Admin.insertOne(adminData);
 
-      const emailSent = await sendVerificationEmail(
-        normalizedEmail,
-        token
-      );
-
       return res.status(201).json({
         success: true,
-        message: emailSent
-          ? "Admin account created. Verification email sent."
-          : "Admin account created, but verification email could not be sent. Please resend verification.",
+        message: "Admin account created successfully.",
         admin: {
           id: result.insertedId,
           email: normalizedEmail,
           role,
           isActive: true,
-          isEmailVerified: false,
+         
         },
-        emailSent,
       });
     } catch (error) {
       if (error.code === 11000) {
@@ -2210,7 +1953,7 @@ app.get(
             email: 1,
             role: 1,
             isActive: 1,
-            isEmailVerified: 1,
+          
             lastLoginAt: 1,
             createdAt: 1,
           },
@@ -2281,7 +2024,7 @@ app.patch(
         });
       }
 
-      const admin = await Admin.findOne(
+      const updatedAdmin = await Admin.findOne(
         { _id: adminId },
         {
           projection: {
@@ -2289,7 +2032,7 @@ app.patch(
             email: 1,
             role: 1,
             isActive: 1,
-            isEmailVerified: 1,
+           
             lastLoginAt: 1,
           },
         }
@@ -2298,7 +2041,7 @@ app.patch(
       return res.status(200).json({
         success: true,
         message: "Admin role updated successfully.",
-        admin,
+        admin: updatedAdmin,
       });
     } catch (error) {
       next(error);
